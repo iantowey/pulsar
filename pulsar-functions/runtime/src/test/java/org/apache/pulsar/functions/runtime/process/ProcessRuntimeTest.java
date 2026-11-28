@@ -442,6 +442,8 @@ public class ProcessRuntimeTest {
         assertEquals(goInstanceConfig.get("name"), TEST_NAME);
         assertEquals(goInstanceConfig.get("runtime"), 3);
         assertEquals(goInstanceConfig.get("secretsProviderClassName"), "secretsprovider.ClearTextSecretsProvider");
+        // the config of the secrets provider must reach the Go instance together with the class name
+        assertEquals(goInstanceConfig.get("secretsProviderConfig"), "{\"Config\":\"Value\"}");
         assertEquals(goInstanceConfig.get("clientAuthenticationPlugin"), "com.MyAuth");
         assertEquals(goInstanceConfig.get("clientAuthenticationParameters"), "{\"authParam1\": \"authParamValue1\"}");
         assertEquals(goInstanceConfig.get("tlsTrustCertsFilePath"), "");

@@ -18,6 +18,7 @@
   "processingGuarantees": 0,
   "secretsMap": "{\"DB_PASSWORD\":{\"path\":\"db\",\"key\":\"password\"},\"DB_USER\":{\"path\":\"db\",\"key\":\"user\"}}",
   "secretsProviderClassName": "EnvironmentBasedSecretsProvider",
+  "secretsProviderConfig": "{\"address\":\"http://vault:8200\"}",
   "userConfig": "{\"key\":\"value\"}",
   "clientAuthenticationPlugin": "org.apache.pulsar.client.impl.auth.AuthenticationToken",
   "clientAuthenticationParameters": "file:///etc/auth/token",

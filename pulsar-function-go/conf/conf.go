@@ -53,6 +53,8 @@ type Conf struct {
 	Runtime              int32  `json:"runtime" yaml:"runtime"`
 	// Secrets provider the function worker selected for the function
 	SecretsProviderClassName string `json:"secretsProviderClassName" yaml:"secretsProviderClassName"`
+	// Config of the secrets provider, a JSON object, or "" for none
+	SecretsProviderConfig string `json:"secretsProviderConfig" yaml:"secretsProviderConfig"`
 	// Authentication
 	ClientAuthenticationPlugin     string `json:"clientAuthenticationPlugin" yaml:"clientAuthenticationPlugin"`
 	ClientAuthenticationParameters string `json:"clientAuthenticationParameters" yaml:"clientAuthenticationParameters"`

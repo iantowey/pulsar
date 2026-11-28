@@ -1079,6 +1079,8 @@ public class KubernetesRuntimeTest {
         assertEquals(goInstanceConfig.get("runtime"), 3);
         // the function has no secrets, so TestSecretProviderConfigurator selects no provider
         assertEquals(goInstanceConfig.get("secretsProviderClassName"), "");
+        // without a provider class name, its config is not carried either
+        assertEquals(goInstanceConfig.get("secretsProviderConfig"), "");
         assertEquals(goInstanceConfig.get("cpu"), 1.0);
         assertEquals(goInstanceConfig.get("funcVersion"), "1.0");
         assertEquals(goInstanceConfig.get("disk"), 10000);

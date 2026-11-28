@@ -141,7 +141,8 @@ public class RuntimeUtilsTest {
 
         List<String> commands = RuntimeUtils.getGoInstanceCmd(instanceConfig, authConfig, "config",
                 "pulsar://localhost:6650", "bk://localhost:4181",
-                "http://localhost:8080", "EnvironmentBasedSecretsProvider", k8sRuntime);
+                "http://localhost:8080", "EnvironmentBasedSecretsProvider",
+                "{\"address\":\"http://vault:8200\",\"token\":\"s3cr3t\"}", k8sRuntime);
         if (k8sRuntime) {
             goInstanceConfig = new ObjectMapper().readValue(commands.get(2).replaceAll("^\'|\'$", ""), HashMap.class);
         } else {
@@ -158,6 +159,9 @@ public class RuntimeUtilsTest {
         Assert.assertEquals(goInstanceConfig.get("sourceSpecsTopic"), "go-func-input");
         Assert.assertEquals(goInstanceConfig.get("secretsMap"), secretsMap.toString());
         Assert.assertEquals(goInstanceConfig.get("secretsProviderClassName"), "EnvironmentBasedSecretsProvider");
+        // the config of the secrets provider must reach the Go instance with the class name
+        Assert.assertEquals(goInstanceConfig.get("secretsProviderConfig"),
+                "{\"address\":\"http://vault:8200\",\"token\":\"s3cr3t\"}");
         Assert.assertEquals(goInstanceConfig.get("sourceSchemaType"), "");
         Assert.assertEquals(goInstanceConfig.get("sinkSpecsTopic"), "");
         Assert.assertEquals(goInstanceConfig.get("clusterName"), "kluster");
@@ -238,7 +242,7 @@ public class RuntimeUtilsTest {
 
         List<String> commands = RuntimeUtils.getGoInstanceCmd(instanceConfig, authConfig, "function",
                 "pulsar://localhost:6650", "bk://localhost:4181", "http://localhost:8080",
-                "EnvironmentBasedSecretsProvider", false);
+                "EnvironmentBasedSecretsProvider", "{\"address\":\"http://vault:8200\"}", false);
 
         ObjectMapper mapper = new ObjectMapper();
         JsonNode expected;
@@ -266,6 +270,59 @@ public class RuntimeUtilsTest {
             }
         }
         return parsed;
+    }
+
+    /**
+     * A GO function whose secrets provider has no config must not get one in the JSON. The empty
+     * string is what the Go instance reads as "no config", not as an empty JSON object.
+     */
+    @SuppressWarnings({"deprecation", "unchecked"})
+    @Test
+    public void getGoInstanceCmdWithoutSecretsProviderConfig() throws IOException {
+        InstanceConfig instanceConfig = new InstanceConfig();
+        instanceConfig.setClusterName("kluster");
+        instanceConfig.setFunctionId("func-7734");
+        instanceConfig.setFunctionVersion("1.0.0");
+        instanceConfig.setFunctionDetails(new FunctionDetails()
+                .setRuntime(FunctionDetails.Runtime.GO)
+                .setTenant("public")
+                .setNamespace("default")
+                .setName("go-func"));
+
+        List<String> commands = RuntimeUtils.getGoInstanceCmd(instanceConfig,
+                AuthenticationConfig.builder().build(), "config",
+                "pulsar://localhost:6650", "bk://localhost:4181", "http://localhost:8080",
+                "EnvironmentBasedSecretsProvider", null, false);
+
+        HashMap<String, String> goInstanceConfig =
+                new ObjectMapper().readValue(commands.get(2), HashMap.class);
+        // the class name is still there, the config is the empty string the Go instance treats as none
+        Assert.assertEquals(goInstanceConfig.get("secretsProviderClassName"), "EnvironmentBasedSecretsProvider");
+        Assert.assertEquals(goInstanceConfig.get("secretsProviderConfig"), "");
+    }
+
+    @SuppressWarnings({"deprecation", "unchecked"})
+    @Test
+    public void getGoInstanceCmdWithoutSecretsProviderClassNameDropsConfig() throws IOException {
+        InstanceConfig instanceConfig = new InstanceConfig();
+        instanceConfig.setClusterName("kluster");
+        instanceConfig.setFunctionId("func-7734");
+        instanceConfig.setFunctionVersion("1.0.0");
+        instanceConfig.setFunctionDetails(new FunctionDetails()
+                .setRuntime(FunctionDetails.Runtime.GO)
+                .setTenant("public")
+                .setNamespace("default")
+                .setName("go-func"));
+
+        List<String> commands = RuntimeUtils.getGoInstanceCmd(instanceConfig,
+                AuthenticationConfig.builder().build(), "config",
+                "pulsar://localhost:6650", "bk://localhost:4181", "http://localhost:8080",
+                "", "{\"address\":\"http://vault:8200\"}", false);
+
+        HashMap<String, String> goInstanceConfig =
+                new ObjectMapper().readValue(commands.get(2), HashMap.class);
+        Assert.assertEquals(goInstanceConfig.get("secretsProviderClassName"), "");
+        Assert.assertEquals(goInstanceConfig.get("secretsProviderConfig"), "");
     }
 
     @DataProvider(name = "k8sRuntime")

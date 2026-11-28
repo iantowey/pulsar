@@ -46,6 +46,7 @@ public class GoInstanceConfig {
     private int processingGuarantees;
     private String secretsMap = "";
     private String secretsProviderClassName = "";
+    private String secretsProviderConfig = "";
     private String userConfig = "";
 
     private String clientAuthenticationPlugin = "";

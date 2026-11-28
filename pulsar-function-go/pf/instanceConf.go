@@ -47,6 +47,7 @@ type instanceConf struct {
 	expectedHealthCheckInterval int32
 	metricsPort                 int
 	secretsProviderClassName    string
+	secretsProviderConfig       string
 	authPlugin                  string
 	authParams                  string
 	tlsTrustCertsPath           string
@@ -87,6 +88,7 @@ func newInstanceConfWithConf(cfg *conf.Conf) *instanceConf {
 		expectedHealthCheckInterval: cfg.ExpectedHealthCheckInterval,
 		metricsPort:                 cfg.MetricsPort,
 		secretsProviderClassName:    cfg.SecretsProviderClassName,
+		secretsProviderConfig:       cfg.SecretsProviderConfig,
 		funcDetails: pb.FunctionDetails{
 			Tenant:               cfg.Tenant,
 			Namespace:            cfg.NameSpace,

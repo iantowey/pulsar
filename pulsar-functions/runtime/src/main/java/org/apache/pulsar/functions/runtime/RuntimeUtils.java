@@ -139,6 +139,7 @@ public class RuntimeUtils {
                                                 String stateStorageServiceUrl,
                                                 String pulsarWebServiceUrl,
                                                 String secretsProviderClassName,
+                                                String secretsProviderConfig,
                                                 boolean k8sRuntime) throws IOException {
         final List<String> args = new LinkedList<>();
         GoInstanceConfig goInstanceConfig = new GoInstanceConfig();
@@ -203,6 +204,9 @@ public class RuntimeUtils {
         }
         if (!StringUtils.isEmpty(secretsProviderClassName)) {
             goInstanceConfig.setSecretsProviderClassName(secretsProviderClassName);
+            if (!StringUtils.isEmpty(secretsProviderConfig)) {
+                goInstanceConfig.setSecretsProviderConfig(secretsProviderConfig);
+            }
         }
         if (instanceConfig.getFunctionDetails().getUserConfig() != null) {
             goInstanceConfig.setUserConfig(instanceConfig.getFunctionDetails().getUserConfig());
@@ -334,7 +338,7 @@ public class RuntimeUtils {
         if (instanceConfig.getFunctionDetails().getRuntime() == FunctionDetails.Runtime.GO) {
             return getGoInstanceCmd(instanceConfig, authConfig, originalCodeFileName,
                     pulsarServiceUrl, stateStorageServiceUrl, pulsarWebServiceUrl,
-                    secretsProviderClassName, k8sRuntime);
+                    secretsProviderClassName, secretsProviderConfig, k8sRuntime);
         }
 
         if (instanceConfig.getFunctionDetails().getRuntime() == FunctionDetails.Runtime.JAVA) {
