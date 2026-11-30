@@ -30,7 +30,29 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	log "github.com/apache/pulsar/pulsar-function-go/logutil"
+	pb "github.com/apache/pulsar/pulsar-function-go/pb"
 )
+
+// logAppenderTestClient returns a recordingProducer from CreateProducer so setupLogHandler
+// can be tested without a broker.
+type logAppenderTestClient struct {
+	pulsar.Client
+	producer pulsar.Producer
+}
+
+func (c *logAppenderTestClient) CreateProducer(pulsar.ProducerOptions) (pulsar.Producer, error) {
+	return c.producer, nil
+}
+
+func enableLogCapture(t *testing.T) {
+	t.Helper()
+	log.SetCaptureEntries(true)
+	log.DrainEntries()
+	t.Cleanup(func() {
+		log.SetCaptureEntries(true)
+		log.DrainEntries()
+	})
+}
 
 // recordingProducer records the payloads sent to the log topic.
 type recordingProducer struct {
@@ -65,7 +87,7 @@ func (p *recordingProducer) sent(text string) bool {
 }
 
 func TestLogAppenderFlushesPeriodically(t *testing.T) {
-	log.DrainEntries()
+	enableLogCapture(t)
 	producer := &recordingProducer{}
 	appender := &LogAppender{producer: producer}
 	appender.startFlushing(10 * time.Millisecond)
@@ -79,7 +101,7 @@ func TestLogAppenderFlushesPeriodically(t *testing.T) {
 }
 
 func TestLogAppenderStopFlushesRemainingEntries(t *testing.T) {
-	log.DrainEntries()
+	enableLogCapture(t)
 	producer := &recordingProducer{}
 	appender := &LogAppender{producer: producer}
 	appender.startFlushing(time.Hour)
@@ -93,12 +115,62 @@ func TestLogAppenderStopFlushesRemainingEntries(t *testing.T) {
 }
 
 func TestAddLogTopicHandlerWithoutLogTopic(t *testing.T) {
-	log.Info("logged without a log topic")
-	instance := &goInstance{context: NewFuncContext()}
+	enableLogCapture(t)
+	log.Info("logged before setup without a log topic")
+	ctx := NewFuncContext()
+	ctx.instanceConf.funcDetails.LogTopic = ""
+	instance := &goInstance{context: ctx}
+	assert.NoError(t, instance.setupLogHandler())
 
+	log.Info("logged without a log topic")
 	instance.addLogTopicHandler()
 
-	for _, entry := range log.DrainEntries() {
-		assert.NotContains(t, entry, "logged without a log topic")
+	assert.Empty(t, log.DrainEntries())
+}
+
+// TestSetupLogHandlerReenablesCaptureForLaterLogTopic checks that disabling capture for an
+// instance without a log topic does not stick when a later setup configures a log topic.
+func TestSetupLogHandlerReenablesCaptureForLaterLogTopic(t *testing.T) {
+	enableLogCapture(t)
+
+	log.Info("logged before no-topic setup")
+	noTopicInstance := &goInstance{
+		context: &FunctionContext{
+			instanceConf: &instanceConf{
+				funcDetails: pb.FunctionDetails{
+					Tenant:    "public",
+					Namespace: "default",
+					Name:      "no-log-topic-fn",
+				},
+			},
+		},
 	}
+	assert.NoError(t, noTopicInstance.setupLogHandler())
+	assert.Empty(t, log.DrainEntries())
+
+	log.Info("logged while capture disabled")
+	assert.Empty(t, log.DrainEntries())
+
+	producer := &recordingProducer{}
+	withTopicInstance := &goInstance{
+		client: &logAppenderTestClient{producer: producer},
+		context: &FunctionContext{
+			instanceConf: &instanceConf{
+				funcDetails: pb.FunctionDetails{
+					Tenant:    "public",
+					Namespace: "default",
+					Name:      "with-log-topic-fn",
+					LogTopic:  "persistent://public/default/logs",
+				},
+			},
+		},
+	}
+	assert.NoError(t, withTopicInstance.setupLogHandler())
+	defer withTopicInstance.closeLogTopic()
+
+	log.Info("logged after log-topic setup")
+	withTopicInstance.addLogTopicHandler()
+
+	assert.True(t, producer.sent("logged after log-topic setup"))
+	assert.False(t, producer.sent("logged while capture disabled"))
 }

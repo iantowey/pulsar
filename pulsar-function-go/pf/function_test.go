@@ -29,6 +29,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -181,4 +182,165 @@ func TestInvokes(t *testing.T) {
 			}
 		})
 	}
+}
+
+type customError struct{}
+
+func (*customError) Error() string { return "custom" }
+
+// TestDirectMatchesReflection checks that every signature called without reflection
+// returns the same values and errors as the reflection path.
+func TestDirectMatchesReflection(t *testing.T) {
+	output := []byte("output")
+	bad := errors.New("bad stuff")
+	var typedNil *customError
+	ctxKey := struct{}{}
+	ctx := context.WithValue(context.TODO(), ctxKey, "value")
+	checkCtx := func(c context.Context) {
+		if c.Value(ctxKey) != "value" {
+			panic("unexpected context")
+		}
+	}
+
+	testCases := []struct {
+		name     string
+		function interface{}
+	}{
+		{"ctx input output", func(c context.Context, in []byte) ([]byte, error) { checkCtx(c); return in, nil }},
+		{"ctx input output error", func(c context.Context, in []byte) ([]byte, error) { checkCtx(c); return in, bad }},
+		{"ctx input nil output", func(c context.Context, in []byte) ([]byte, error) { checkCtx(c); return nil, nil }},
+		{"ctx input empty output", func(c context.Context, in []byte) ([]byte, error) { checkCtx(c); return []byte{}, nil }},
+		{"ctx input typed nil error", func(c context.Context, in []byte) ([]byte, error) { return nil, typedNil }},
+		{"ctx input error", func(c context.Context, in []byte) error { checkCtx(c); return bad }},
+		{"ctx input nil error", func(c context.Context, in []byte) error { checkCtx(c); return nil }},
+		{"ctx input", func(c context.Context, in []byte) { checkCtx(c) }},
+		{"ctx output", func(c context.Context) ([]byte, error) { checkCtx(c); return output, nil }},
+		{"ctx output error", func(c context.Context) ([]byte, error) { checkCtx(c); return output, bad }},
+		{"ctx error", func(c context.Context) error { checkCtx(c); return bad }},
+		{"ctx nil error", func(c context.Context) error { checkCtx(c); return nil }},
+		{"ctx", func(c context.Context) { checkCtx(c) }},
+		{"input output", func(in []byte) ([]byte, error) { return in, nil }},
+		{"input output error", func(in []byte) ([]byte, error) { return in, bad }},
+		{"input error", func(in []byte) error { return bad }},
+		{"input nil error", func(in []byte) error { return nil }},
+		{"input", func(in []byte) {}},
+		{"output", func() ([]byte, error) { return output, nil }},
+		{"output error", func() ([]byte, error) { return nil, bad }},
+		{"error", func() error { return bad }},
+		{"nil error", func() error { return nil }},
+		{"no arguments", func() {}},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			direct := directFunction(testCase.function)
+			assert.NotNil(t, direct)
+
+			handlerType := reflect.TypeOf(testCase.function)
+			takesContext, err := validateArguments(handlerType)
+			assert.NoError(t, err)
+			reflected := reflectFunction(reflect.ValueOf(testCase.function), handlerType, takesContext)
+
+			for _, in := range [][]byte{input, {}, nil} {
+				directVal, directErr := direct(ctx, in)
+				reflectVal, reflectErr := reflected(ctx, in)
+				assert.True(t, reflect.DeepEqual(reflectVal, directVal),
+					"val mismatch: reflect=%#v direct=%#v", reflectVal, directVal)
+				assert.Equal(t, reflectVal == nil, directVal == nil)
+				assert.Equal(t, reflectErr, directErr)
+				assert.Equal(t, reflectErr == nil, directErr == nil)
+
+				directVal, directErr = newFunction(testCase.function).process(ctx, in)
+				reflectVal, reflectErr = pulsarFunction(reflected).process(ctx, in)
+				assert.True(t, reflect.DeepEqual(reflectVal, directVal),
+					"process val mismatch: reflect=%#v direct=%#v", reflectVal, directVal)
+				assert.Equal(t, reflectVal == nil, directVal == nil)
+				assert.Equal(t, reflectErr, directErr)
+				assert.Equal(t, reflectErr == nil, directErr == nil)
+			}
+		})
+	}
+}
+
+func capturePanic(fn func()) (panicked bool, val interface{}) {
+	defer func() {
+		if r := recover(); r != nil {
+			panicked = true
+			val = r
+		}
+	}()
+	fn()
+	return false, nil
+}
+
+func TestDirectTypedNilPanicsLikeReflection(t *testing.T) {
+	testCases := []struct {
+		name     string
+		function interface{}
+	}{
+		{"ctx input output", (func(context.Context, []byte) ([]byte, error))(nil)},
+		{"ctx input error", (func(context.Context, []byte) error)(nil)},
+		{"ctx input", (func(context.Context, []byte))(nil)},
+		{"ctx output", (func(context.Context) ([]byte, error))(nil)},
+		{"ctx error", (func(context.Context) error)(nil)},
+		{"ctx", (func(context.Context))(nil)},
+		{"input output", (func([]byte) ([]byte, error))(nil)},
+		{"input error", (func([]byte) error)(nil)},
+		{"input", (func([]byte))(nil)},
+		{"output", (func() ([]byte, error))(nil)},
+		{"error", (func() error)(nil)},
+		{"no arguments", (func())(nil)},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Nil(t, directFunction(tc.function))
+
+			handlerType := reflect.TypeOf(tc.function)
+			takesContext, err := validateArguments(handlerType)
+			assert.NoError(t, err)
+			reflected := pulsarFunction(reflectFunction(reflect.ValueOf(tc.function), handlerType, takesContext))
+			wrapped := newFunction(tc.function)
+
+			newPanicked, newPanic := capturePanic(func() { _, _ = wrapped.process(context.TODO(), input) })
+			refPanicked, refPanic := capturePanic(func() { _, _ = reflected.process(context.TODO(), input) })
+
+			assert.True(t, newPanicked)
+			assert.True(t, refPanicked)
+			assert.Equal(t, reflect.TypeOf(refPanic), reflect.TypeOf(newPanic))
+			assert.True(t, reflect.DeepEqual(refPanic, newPanic),
+				"panic mismatch: reflect=%#v new=%#v", refPanic, newPanic)
+		})
+	}
+}
+
+func TestDirectPanicsLikeReflection(t *testing.T) {
+	function := func(c context.Context, in []byte) ([]byte, error) { panic("user panic") }
+	handlerType := reflect.TypeOf(function)
+	reflected := reflectFunction(reflect.ValueOf(function), handlerType, true)
+
+	assert.PanicsWithValue(t, "user panic", func() { _, _ = directFunction(function)(context.TODO(), input) })
+	assert.PanicsWithValue(t, "user panic", func() { _, _ = reflected(context.TODO(), input) })
+}
+
+func TestDirectNilContextLikeReflection(t *testing.T) {
+	function := func(c context.Context, in []byte) ([]byte, error) { return in, nil }
+	reflected := reflectFunction(reflect.ValueOf(function), reflect.TypeOf(function), true)
+
+	//nolint:staticcheck
+	assert.Panics(t, func() { _, _ = reflected(nil, input) })
+	//nolint:staticcheck
+	assert.Panics(t, func() { _, _ = directFunction(function)(nil, input) })
+}
+
+type namedHandler func(context.Context, []byte) ([]byte, error)
+
+// TestOtherSignaturesUseReflection checks that signatures without a direct call still work.
+func TestOtherSignaturesUseReflection(t *testing.T) {
+	assert.Nil(t, directFunction(namedHandler(func(c context.Context, in []byte) ([]byte, error) { return in, nil })))
+	assert.Nil(t, directFunction(func(c context.Context, in []byte) ([]byte, *customError) { return in, nil }))
+
+	response, err := newFunction(namedHandler(func(c context.Context, in []byte) ([]byte, error) {
+		return in, nil
+	})).process(context.TODO(), input)
+	assert.NoError(t, err)
+	assert.Equal(t, input, response)
 }

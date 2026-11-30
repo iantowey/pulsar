@@ -89,11 +89,22 @@ func Fatalf(format string, v ...interface{}) {
 }
 
 // entries holds the formatted log entries that have not been sent to the log topic yet.
-// The hook appends to it from any goroutine, so it is guarded by entriesMutex.
+// The hook appends to it from any goroutine, so entries and captureDisabled are guarded
+// by entriesMutex.
 var (
 	entriesMutex sync.Mutex
 	entries      []string
+	// captureDisabled stops the hook from capturing entries, for when there is no log topic.
+	captureDisabled bool
 )
+
+// SetCaptureEntries sets whether log entries are captured for the log topic. Capturing is
+// on by default. Turning it off leaves the logs written to the output unchanged.
+func SetCaptureEntries(capture bool) {
+	entriesMutex.Lock()
+	captureDisabled = !capture
+	entriesMutex.Unlock()
+}
 
 // DrainEntries returns the log entries captured since the previous call and clears the buffer.
 func DrainEntries() []string {
@@ -124,13 +135,21 @@ func (hook *contextHook) Fire(entry *log.Entry) error {
 			break
 		}
 	}
+	entriesMutex.Lock()
+	disabled := captureDisabled
+	entriesMutex.Unlock()
+	if disabled {
+		return nil
+	}
 	strEntry, err := entry.String()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Unable to read entry, %v", err)
 		return err
 	}
 	entriesMutex.Lock()
-	entries = append(entries, strEntry)
+	if !captureDisabled {
+		entries = append(entries, strEntry)
+	}
 	entriesMutex.Unlock()
 	return nil
 }

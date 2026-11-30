@@ -147,9 +147,17 @@ func (gi *goInstance) startFunction(function function) error {
 		return err
 	}
 
-	idleDuration := getIdleTimeout(time.Millisecond * gi.context.instanceConf.killAfterIdle)
-	idleTimer := time.NewTimer(idleDuration)
-	defer idleTimer.Stop()
+	// Without a positive killAfterIdle the instance never goes idle, so no timer is needed and
+	// idleTimeout stays nil, which blocks forever in the select below.
+	var idleTimer *time.Timer
+	var idleTimeout <-chan time.Time
+	var idleDuration time.Duration
+	if gi.context.instanceConf.killAfterIdle > 0 {
+		idleDuration = getIdleTimeout(time.Millisecond * gi.context.instanceConf.killAfterIdle)
+		idleTimer = time.NewTimer(idleDuration)
+		defer idleTimer.Stop()
+		idleTimeout = idleTimer.C
+	}
 
 	servicer := InstanceControlServicer{goInstance: gi}
 	servicer.serve(gi)
@@ -165,7 +173,7 @@ CLOSE:
 			atMostOnce := gi.context.instanceConf.funcDetails.ProcessingGuarantees == pb.ProcessingGuarantees_ATMOST_ONCE
 			autoAck := gi.context.instanceConf.funcDetails.AutoAck //nolint:staticcheck
 			if autoAck && atMostOnce {
-				gi.ackInputMessage(msgInput)
+				gi.ackInputMessage(cm)
 			}
 			gi.stats.incrTotalReceived()
 			gi.addLogTopicHandler()
@@ -175,21 +183,23 @@ CLOSE:
 
 			output, err := gi.handlerMsg(msgInput)
 			if err != nil {
-				gi.handleUserError(msgInput, err)
+				gi.handleUserError(cm, err)
 				continue
 			}
 
 			gi.stats.processTimeEnd()
-			gi.processResult(msgInput, output)
-		case <-idleTimer.C:
+			gi.processResult(cm, output)
+		case <-idleTimeout:
 			close(channel)
 			break CLOSE
 		}
 		// reset the idle timer and drain if appropriate before the next loop
-		if !idleTimer.Stop() {
-			<-idleTimer.C
+		if idleTimer != nil {
+			if !idleTimer.Stop() {
+				<-idleTimer.C
+			}
+			idleTimer.Reset(idleDuration)
 		}
-		idleTimer.Reset(idleDuration)
 	}
 
 	gi.closeLogTopic()
@@ -462,18 +472,18 @@ func (gi *goInstance) shouldNackInputOnFailure() bool {
 		guarantee == pb.ProcessingGuarantees_MANUAL
 }
 
-func (gi *goInstance) handleUserError(msgInput pulsar.Message, err error) {
+func (gi *goInstance) handleUserError(cm pulsar.ConsumerMessage, err error) {
 	log.Errorf("handler message error:%v", err)
 	if gi.shouldNackInputOnFailure() {
-		gi.nackInputMessage(msgInput)
+		gi.nackInputMessage(cm)
 	}
 	gi.stats.incrTotalUserExceptions(err)
 	gi.stats.processTimeEnd()
 }
 
-func (gi *goInstance) handlePublishError(msgInput pulsar.Message, err error) {
+func (gi *goInstance) handlePublishError(cm pulsar.ConsumerMessage, err error) {
 	if gi.context.instanceConf.funcDetails.ProcessingGuarantees == pb.ProcessingGuarantees_ATLEAST_ONCE {
-		gi.nackInputMessage(msgInput)
+		gi.nackInputMessage(cm)
 	}
 	gi.stats.incrTotalSysExceptions(err)
 	log.Errorf("failed to publish output message: %v", err)
@@ -490,7 +500,7 @@ func (gi *goInstance) handlerMsg(input pulsar.Message) (output []byte, err error
 	return gi.function.process(ctx, msgInput)
 }
 
-func (gi *goInstance) processResult(msgInput pulsar.Message, output []byte) {
+func (gi *goInstance) processResult(cm pulsar.ConsumerMessage, output []byte) {
 	atLeastOnce := gi.context.instanceConf.funcDetails.ProcessingGuarantees == pb.ProcessingGuarantees_ATLEAST_ONCE
 	autoAck := gi.context.instanceConf.funcDetails.AutoAck //nolint:staticcheck
 
@@ -508,13 +518,13 @@ func (gi *goInstance) processResult(msgInput pulsar.Message, output []byte) {
 				// semantics, ensure we nack so someone else can get it, in case we are the only handler. Then mark
 				// exception and fail out.
 				if err != nil {
-					gi.handlePublishError(msgInput, err)
+					gi.handlePublishError(cm, err)
 					return
 				}
 				// Otherwise the message succeeded. If the SDK is entrusted with responding and we are using
 				// atLeastOnce delivery semantics, ack the message.
 				if autoAck && atLeastOnce {
-					gi.ackInputMessage(msgInput)
+					gi.ackInputMessage(cm)
 				}
 				gi.stats.incrTotalProcessedSuccessfully()
 			},
@@ -524,33 +534,40 @@ func (gi *goInstance) processResult(msgInput pulsar.Message, output []byte) {
 
 	// No output from the function or no output topic. Ack if we need to and mark the success before returning.
 	if autoAck && atLeastOnce {
-		gi.ackInputMessage(msgInput)
+		gi.ackInputMessage(cm)
 	}
 	gi.stats.incrTotalProcessedSuccessfully()
 }
 
 // ackInputMessage doesn't produce any result, or the user doesn't want the result.
-func (gi *goInstance) ackInputMessage(inputMessage pulsar.Message) {
-	log.Debugf("ack input message topic name is: %s", inputMessage.Topic())
-	gi.respondMessage(inputMessage, true)
+func (gi *goInstance) ackInputMessage(cm pulsar.ConsumerMessage) {
+	log.Debugf("ack input message topic name is: %s", cm.Message.Topic())
+	gi.respondMessage(cm, true)
 }
 
-func (gi *goInstance) nackInputMessage(inputMessage pulsar.Message) {
-	gi.respondMessage(inputMessage, false)
+func (gi *goInstance) nackInputMessage(cm pulsar.ConsumerMessage) {
+	gi.respondMessage(cm, false)
 }
 
-func (gi *goInstance) respondMessage(inputMessage pulsar.Message, ack bool) {
-	topicName, err := ParseTopicName(inputMessage.Topic())
-	if err != nil {
-		log.Errorf("unable respond to message ID %s - invalid topic: %v", messageIDStr(inputMessage), err)
-		return
+func (gi *goInstance) respondMessage(cm pulsar.ConsumerMessage, ack bool) {
+	inputMessage := cm.Message
+	// The client sets the consumer that received the message, which also covers the topics
+	// matched by a regex input. Fall back to the consumer of the message's topic otherwise.
+	consumer := cm.Consumer
+	if consumer == nil {
+		topicName, err := ParseTopicName(inputMessage.Topic())
+		if err != nil {
+			log.Errorf("unable respond to message ID %s - invalid topic: %v", messageIDStr(inputMessage), err)
+			return
+		}
+		// consumers are indexed by topic name only (no partition)
+		consumer = gi.consumers[topicName.NameWithoutPartition()]
 	}
-	// consumers are indexed by topic name only (no partition)
 	if ack {
-		gi.consumers[topicName.NameWithoutPartition()].Ack(inputMessage)
+		consumer.Ack(inputMessage)
 		return
 	}
-	gi.consumers[topicName.NameWithoutPartition()].Nack(inputMessage)
+	consumer.Nack(inputMessage)
 }
 
 func getIdleTimeout(timeoutMilliSecond time.Duration) time.Duration {
@@ -562,6 +579,7 @@ func getIdleTimeout(timeoutMilliSecond time.Duration) time.Duration {
 
 func (gi *goInstance) setupLogHandler() error {
 	if gi.context.instanceConf.funcDetails.GetLogTopic() != "" {
+		log.SetCaptureEntries(true)
 		gi.context.logAppender = NewLogAppender(
 			gi.client, //pulsar client
 			gi.context.instanceConf.funcDetails.GetLogTopic(), //log topic
@@ -571,13 +589,15 @@ func (gi *goInstance) setupLogHandler() error {
 		)
 		return gi.context.logAppender.Start()
 	}
+	// Without a log topic nothing reads the captured entries, so stop capturing them.
+	log.SetCaptureEntries(false)
+	log.DrainEntries()
 	return nil
 }
 
 func (gi *goInstance) addLogTopicHandler() {
-	// Drain the captured entries regardless gi.context.logAppender is set or not
 	if gi.context.logAppender == nil {
-		log.DrainEntries()
+		// Capture is disabled and the buffer drained at setup when there is no log topic.
 		return
 	}
 

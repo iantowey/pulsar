@@ -113,6 +113,16 @@ func newFunction(inputFunc interface{}) function {
 		return errorHandler(err)
 	}
 
+	if direct := directFunction(inputFunc); direct != nil {
+		return direct
+	}
+
+	return reflectFunction(handler, handlerType, takesContext)
+}
+
+// reflectFunction calls the handler through reflection. It supports every signature
+// that passes validateArguments and validateReturns.
+func reflectFunction(handler reflect.Value, handlerType reflect.Type, takesContext bool) pulsarFunction {
 	return pulsarFunction(func(ctx context.Context, input []byte) ([]byte, error) {
 		// construct arguments
 		var args []reflect.Value
@@ -140,6 +150,80 @@ func newFunction(inputFunc interface{}) function {
 
 		return val, err
 	})
+}
+
+// directFunction returns a pulsarFunction that calls the handler without reflection
+// when its type is exactly one of the common signatures, or nil otherwise. The result
+// matches reflectFunction for the same handler. Typed-nil functions and calls with a nil
+// ctx go through reflection, which panics on them, so panic behaviour stays the same.
+func directFunction(inputFunc interface{}) pulsarFunction {
+	if v := reflect.ValueOf(inputFunc); !v.IsValid() || (v.Kind() == reflect.Func && v.IsNil()) {
+		return nil
+	}
+	// The handlers that take a context are wrapped below, the others never read ctx.
+	var direct pulsarFunction
+	switch fn := inputFunc.(type) {
+	case func(context.Context, []byte) ([]byte, error):
+		direct = fn
+	case func(context.Context, []byte) error:
+		direct = func(ctx context.Context, input []byte) ([]byte, error) {
+			return nil, fn(ctx, input)
+		}
+	case func(context.Context, []byte):
+		direct = func(ctx context.Context, input []byte) ([]byte, error) {
+			fn(ctx, input)
+			return nil, nil
+		}
+	case func(context.Context) ([]byte, error):
+		direct = func(ctx context.Context, _ []byte) ([]byte, error) {
+			return fn(ctx)
+		}
+	case func(context.Context) error:
+		direct = func(ctx context.Context, _ []byte) ([]byte, error) {
+			return nil, fn(ctx)
+		}
+	case func(context.Context):
+		direct = func(ctx context.Context, _ []byte) ([]byte, error) {
+			fn(ctx)
+			return nil, nil
+		}
+	case func([]byte) ([]byte, error):
+		return func(_ context.Context, input []byte) ([]byte, error) {
+			return fn(input)
+		}
+	case func([]byte) error:
+		return func(_ context.Context, input []byte) ([]byte, error) {
+			return nil, fn(input)
+		}
+	case func([]byte):
+		return func(_ context.Context, input []byte) ([]byte, error) {
+			fn(input)
+			return nil, nil
+		}
+	case func() ([]byte, error):
+		return func(_ context.Context, _ []byte) ([]byte, error) {
+			return fn()
+		}
+	case func() error:
+		return func(_ context.Context, _ []byte) ([]byte, error) {
+			return nil, fn()
+		}
+	case func():
+		return func(_ context.Context, _ []byte) ([]byte, error) {
+			fn()
+			return nil, nil
+		}
+	default:
+		return nil
+	}
+
+	fallback := reflectFunction(reflect.ValueOf(inputFunc), reflect.TypeOf(inputFunc), true)
+	return func(ctx context.Context, input []byte) ([]byte, error) {
+		if ctx == nil {
+			return fallback(ctx, input)
+		}
+		return direct(ctx, input)
+	}
 }
 
 // Rules:
