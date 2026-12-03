@@ -20,6 +20,7 @@
 package pf
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -34,6 +35,13 @@ import (
 // ErrSecretNotFound is returned by FunctionContext.GetSecret when the function has no secret of
 // the given name, or when its secrets provider has none for it.
 var ErrSecretNotFound = errors.New("secret not found")
+
+// ErrUnsupportedSecretsProvider is returned by FunctionContext.GetSecret when the function worker
+// selected a secrets provider that is neither built in nor registered with
+// RegisterSecretsProvider, or when the clear text
+// provider is selected and a declared secret is a JSON object or array, the shape of a secret
+// reference, rather than a value. Startup is not affected.
+var ErrUnsupportedSecretsProvider = errors.New("unsupported secrets provider")
 
 // SecretsProvider resolves a secret that is in the secrets map of the function. Register an
 // implementation with RegisterSecretsProvider so that the function worker can select it by name
@@ -128,21 +136,26 @@ func RegisterSecretsProvider(className string, newProvider func() SecretsProvide
 	secretsProviders[className] = newProvider
 }
 
-// newSecretsProvider returns the secrets provider that the function worker selected.
+// lookupSecretsProvider returns the factory of the secrets provider that the function worker
+// selected.
 //
 // The instance is compiled into the function binary, so it has to work with any worker. A worker
-// that predates secrets support in Go sends no class name, and a worker with a custom
-// SecretsProviderConfigurator can send the name of a Java or Python class. Any name that is not
-// registered therefore falls back to clear text, with a warning, instead of stopping the function.
-func newSecretsProvider(className string) SecretsProvider {
+// that predates secrets support in Go sends no class name, which selects clear text, as the
+// process runtime of such a worker expects. A worker with a custom SecretsProviderConfigurator can
+// send every runtime the same class name, which is then the name of a Java or Python class. The
+// Java and Python names of the two built-in providers are therefore accepted, as is any name
+// registered with RegisterSecretsProvider. Any other name fails closed on lookup, not at startup:
+// the error wraps ErrUnsupportedSecretsProvider and names the class, and the function gets no
+// secret rather than take a secret reference for the secret.
+func lookupSecretsProvider(className string) (func() SecretsProvider, error) {
 	secretsProvidersMu.RLock()
 	newProvider, ok := secretsProviders[className]
 	secretsProvidersMu.RUnlock()
 	if !ok {
-		log.Warnf("unknown secrets provider %q, falling back to ClearTextSecretsProvider", className)
-		return clearTextSecretsProvider{}
+		log.Warnf("unknown secrets provider %q, the function cannot read its secrets", className)
+		return nil, fmt.Errorf("%w %q", ErrUnsupportedSecretsProvider, className)
 	}
-	return newProvider()
+	return newProvider, nil
 }
 
 // parseSecretsProviderConfig parses the secrets provider config that the function worker sent, a
@@ -171,17 +184,21 @@ func parseSecretsProviderConfig(config string) (map[string]string, error) {
 }
 
 // functionSecrets reads the secrets of a function through the secrets provider that the function
-// worker selected. Nothing is parsed, and no provider is created, before the first secret is read,
-// so a function that reads none is not affected.
+// worker selected. Neither the secrets map nor the provider is looked at before a secret is read,
+// so a function that reads none is not affected by a malformed map or an unsupported provider.
+// The provider is resolved, and its config parsed, only for a secret that is in the map.
 type functionSecrets struct {
-	className  string // secrets provider the function worker selected, "" for none
+	className  string // the class name of the secrets provider that the function worker selected
 	config     string // config of the secrets provider, a JSON object, or ""
 	secretsMap string // the secrets map of the function, a JSON object, or ""
 
-	once     sync.Once
-	provider SecretsProvider
-	secrets  map[string]json.RawMessage
-	err      error
+	load    sync.Once
+	secrets map[string]json.RawMessage
+	err     error
+
+	providerOnce sync.Once
+	provider     SecretsProvider
+	providerErr  error
 }
 
 func newFunctionSecrets(instanceConf *instanceConf) *functionSecrets {
@@ -205,57 +222,48 @@ func isNilSecretsProvider(provider SecretsProvider) bool {
 	}
 }
 
-func initSecretsProvider(ctx context.Context, className string, config map[string]string) (provider SecretsProvider, err error) {
+// initSecretsProvider looks className up, parses config, then creates the provider and
+// initializes it. A class name that is not known gives an error that wraps
+// ErrUnsupportedSecretsProvider, before the config is looked at. A panic of the factory or of Init
+// becomes an error.
+func initSecretsProvider(ctx context.Context, className, config string) (provider SecretsProvider, err error) {
+	newProvider, err := lookupSecretsProvider(className)
+	if err != nil {
+		return nil, err
+	}
+	parsedConfig, err := parseSecretsProviderConfig(config)
+	if err != nil {
+		return nil, err
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			provider = nil
 			err = fmt.Errorf("failed to initialize secrets provider %q: panic: %v", className, r)
 		}
 	}()
-	provider = newSecretsProvider(className)
+	provider = newProvider()
 	if isNilSecretsProvider(provider) {
 		return nil, fmt.Errorf("failed to initialize secrets provider %q: factory returned nil", className)
 	}
-	if err := provider.Init(ctx, config); err != nil {
+	if err := provider.Init(ctx, parsedConfig); err != nil {
 		return nil, fmt.Errorf("failed to initialize secrets provider %q: %w", className, err)
 	}
 	return provider, nil
-}
-
-// load parses the secrets map and the config, then creates and initializes the provider. It runs
-// once, through s.once, and its error is kept for every later call.
-func (s *functionSecrets) load(ctx context.Context) {
-	if s.secretsMap != "" {
-		if err := json.Unmarshal([]byte(s.secretsMap), &s.secrets); err != nil {
-			// The error does not repeat the secrets map: under the clear text provider it is
-			// the secrets.
-			s.err = errors.New("the secrets map of the function is not a JSON object")
-			return
-		}
-	}
-	config, err := parseSecretsProviderConfig(s.config)
-	if err != nil {
-		s.err = err
-		return
-	}
-	initCtx := context.Background()
-	if ctx != nil {
-		initCtx = context.WithoutCancel(ctx)
-	}
-	provider, err := initSecretsProvider(initCtx, s.className, config)
-	if err != nil {
-		s.err = err
-		return
-	}
-	s.provider = provider
 }
 
 func (s *functionSecrets) get(ctx context.Context, secretName string) (string, error) {
 	if s == nil {
 		return "", ErrSecretNotFound
 	}
-	s.once.Do(func() {
-		s.load(ctx)
+	s.load.Do(func() {
+		if s.secretsMap == "" {
+			return
+		}
+		if err := json.Unmarshal([]byte(s.secretsMap), &s.secrets); err != nil {
+			// The error does not repeat the secrets map: under the clear text provider it is
+			// the secrets.
+			s.err = errors.New("the secrets map of the function is not a JSON object")
+		}
 	})
 	if s.err != nil {
 		return "", s.err
@@ -265,9 +273,34 @@ func (s *functionSecrets) get(ctx context.Context, secretName string) (string, e
 		return "", ErrSecretNotFound
 	}
 	var pathToSecret string
-	if err := json.Unmarshal(value, &pathToSecret); err != nil {
+	isString := json.Unmarshal(value, &pathToSecret) == nil
+	if !isString {
 		// not a string: the provider gets the JSON text, which keeps a number as it was written
 		pathToSecret = string(value)
 	}
+	s.providerOnce.Do(func() {
+		// Init gets a context that is not canceled with the one of the first caller, so that
+		// caller cannot fail it for every other.
+		initCtx := context.Background()
+		if ctx != nil {
+			initCtx = context.WithoutCancel(ctx)
+		}
+		s.provider, s.providerErr = initSecretsProvider(initCtx, s.className, s.config)
+	})
+	if s.providerErr != nil {
+		return "", s.providerErr
+	}
+	if _, clearText := s.provider.(clearTextSecretsProvider); clearText && !isString && isJSONObjectOrArray(value) {
+		// The error does not repeat the value: it may be the secret.
+		return "", fmt.Errorf("%w: the clear text secrets provider is selected and the value is "+
+			"a secret reference, not a value; upgrade the function worker",
+			ErrUnsupportedSecretsProvider)
+	}
 	return s.provider.ProvideSecret(ctx, secretName, pathToSecret)
+}
+
+// isJSONObjectOrArray reports whether value is a JSON object or array.
+func isJSONObjectOrArray(value json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(value)
+	return len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[')
 }
